@@ -43,7 +43,17 @@ git clone https://github.com/awtotty/pi-opencode.git ~/.pi/agent/extensions/pi-o
 2. Add billing for Zen or subscribe to Go
 3. Copy your API key
 
-### 2. Set the environment variable
+### 2. Save it with `/login` (recommended)
+
+In pi, run:
+
+```
+/login
+```
+
+Choose an OpenCode provider (for example **OpenCode Zen API Key**) and paste your API key. The extension saves it to pi's auth storage and shares it across all four OpenCode providers.
+
+Alternatively, use an environment variable:
 
 ```bash
 export OPENCODE_API_KEY="your-api-key-here"
@@ -83,13 +93,12 @@ Or use `/model` to browse all available options.
 
 ### "No API key" error
 
+Run `/login`, choose an OpenCode provider, paste your key, then `/reload` if needed.
+
+If using the environment variable instead:
+
 ```bash
 echo $OPENCODE_API_KEY
-```
-
-If empty, set it and reload pi:
-
-```bash
 export OPENCODE_API_KEY="your-key"
 /reload
 ```

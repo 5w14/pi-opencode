@@ -5,7 +5,8 @@
  *
  * Setup:
  *   1. Subscribe at https://opencode.ai/auth and get your API key
- *   2. Set the env var: export OPENCODE_API_KEY="your-key-here"
+ *   2. Run /login and choose an OpenCode provider to paste and save the key
+ *      (or set env var: export OPENCODE_API_KEY="your-key-here")
  *   3. Use /model in pi to select a model
  *
  * Four providers, because each source has two different API types:
@@ -17,6 +18,10 @@
  * Docs: https://opencode.ai/docs/zen/ | https://opencode.ai/docs/go/
  */
 
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { OAuthCredentials, OAuthLoginCallbacks } from "@mariozechner/pi-ai";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 
 type Modality = "text" | "image";
@@ -34,6 +39,59 @@ const OAI_COMPAT = {
 	supportsReasoningEffort: false,
 	maxTokensField: "max_tokens" as const,
 };
+
+const OPENCODE_PROVIDERS = ["opencode-zen", "opencode-zen-anthropic", "opencode-go", "opencode-go-anthropic"] as const;
+
+function getAuthPath() {
+	return join(process.env.PI_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "auth.json");
+}
+
+function saveApiKeyForAllOpenCodeProviders(apiKey: string) {
+	const authPath = getAuthPath();
+	mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
+
+	const data = existsSync(authPath) ? JSON.parse(readFileSync(authPath, "utf-8") || "{}") : {};
+	for (const provider of OPENCODE_PROVIDERS) {
+		data[provider] = { type: "oauth", access: apiKey, refresh: apiKey, expires: 4102444800000 };
+	}
+
+	writeFileSync(authPath, JSON.stringify(data, null, 2), "utf-8");
+	try {
+		// Best effort: keep the saved token private on POSIX platforms.
+		chmodSync(authPath, 0o600);
+	} catch {
+		// chmod is not always meaningful on Windows.
+	}
+}
+
+async function loginOpenCodeApiKey(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
+	callbacks.onAuth({
+		url: "https://opencode.ai/auth",
+		instructions: "Create or copy your OpenCode API key, then paste it below.",
+	});
+
+	const apiKey = (await callbacks.onPrompt({
+		message: "Paste your OpenCode API key:",
+		placeholder: "opencode API key",
+	})).trim();
+
+	if (!apiKey) {
+		throw new Error("OpenCode API key cannot be empty");
+	}
+
+	saveApiKeyForAllOpenCodeProviders(apiKey);
+
+	return { access: apiKey, refresh: apiKey, expires: 4102444800000 };
+}
+
+function opencodeApiKeyLogin(name: string) {
+	return {
+		name,
+		login: loginOpenCodeApiKey,
+		refreshToken: async (credentials: OAuthCredentials) => credentials,
+		getApiKey: (credentials: OAuthCredentials) => credentials.access,
+	};
+}
 
 function toOpenAIModel(m: ModelDef) {
 	return {
@@ -142,6 +200,7 @@ export default function (pi: ExtensionAPI) {
 		baseUrl: "https://opencode.ai/zen/v1",
 		apiKey: "OPENCODE_API_KEY",
 		api: "openai-completions",
+		oauth: opencodeApiKeyLogin("OpenCode Zen API Key"),
 		models: ZEN_OPENAI_MODELS.map(toOpenAIModel),
 	});
 
@@ -150,6 +209,7 @@ export default function (pi: ExtensionAPI) {
 		baseUrl: "https://opencode.ai/zen",
 		apiKey: "OPENCODE_API_KEY",
 		api: "anthropic-messages",
+		oauth: opencodeApiKeyLogin("OpenCode Zen Anthropic API Key"),
 		models: ZEN_ANTHROPIC_MODELS.map(toAnthropicModel),
 	});
 
@@ -158,6 +218,7 @@ export default function (pi: ExtensionAPI) {
 		baseUrl: "https://opencode.ai/zen/go/v1",
 		apiKey: "OPENCODE_API_KEY",
 		api: "openai-completions",
+		oauth: opencodeApiKeyLogin("OpenCode Go API Key"),
 		models: GO_OPENAI_MODELS.map(toOpenAIModel),
 	});
 
@@ -166,6 +227,7 @@ export default function (pi: ExtensionAPI) {
 		baseUrl: "https://opencode.ai/zen/go",
 		apiKey: "OPENCODE_API_KEY",
 		api: "anthropic-messages",
+		oauth: opencodeApiKeyLogin("OpenCode Go Anthropic API Key"),
 		models: GO_ANTHROPIC_MODELS.map(toAnthropicModel),
 	});
 }
