@@ -1,21 +1,8 @@
 /**
  * OpenCode Zen/Go Provider Extension
  *
- * Gives pi access to OpenCode Zen (cash balance) and Go (subscription credits) models.
- *
- * Setup:
- *   1. Subscribe at https://opencode.ai/auth and get your API key
- *   2. Run /login and choose an OpenCode provider to paste and save the key
- *      (or set env var: export OPENCODE_API_KEY="your-key-here")
- *   3. Use /model in pi to select a model
- *
- * Four providers, because each source has two different API types:
- *   - opencode-zen           : OpenAI Chat Completions (https://opencode.ai/zen/v1)
- *   - opencode-zen-anthropic : Anthropic Messages       (https://opencode.ai/zen)
- *   - opencode-go            : OpenAI Chat Completions (https://opencode.ai/zen/go/v1)
- *   - opencode-go-anthropic  : Anthropic Messages       (https://opencode.ai/zen/go)
- *
- * Docs: https://opencode.ai/docs/zen/ | https://opencode.ai/docs/go/
+ * Model lists are fetched from https://models.dev/api.json at extension startup.
+ * Zen models come from the `opencode` provider entry; Go models come from `opencode-go`.
  */
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -25,14 +12,27 @@ import type { OAuthCredentials, OAuthLoginCallbacks } from "@mariozechner/pi-ai"
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 
 type Modality = "text" | "image";
-interface ModelDef {
+type OpenCodeProvider = "opencode" | "opencode-go";
+
+interface ModelsDevModel {
 	id: string;
-	name: string;
-	reasoning: boolean;
-	input: readonly Modality[];
-	contextWindow: number;
-	maxTokens: number;
+	name?: string;
+	reasoning?: boolean;
+	modalities?: { input?: string[] };
+	cost?: { input?: number; output?: number; cache_read?: number; cache_write?: number };
+	limit?: { context?: number; output?: number };
+	provider?: { npm?: string };
 }
+
+interface ModelsDevProvider {
+	models?: Record<string, ModelsDevModel>;
+}
+
+type ModelsDevResponse = Partial<Record<OpenCodeProvider, ModelsDevProvider>>;
+
+const MODELS_DEV_API = "https://models.dev/api.json";
+const DEFAULT_CONTEXT_WINDOW = 128000;
+const DEFAULT_MAX_TOKENS = 16384;
 
 const OAI_COMPAT = {
 	supportsDeveloperRole: false,
@@ -42,8 +42,16 @@ const OAI_COMPAT = {
 
 const OPENCODE_PROVIDERS = ["opencode-zen", "opencode-zen-anthropic", "opencode-go", "opencode-go-anthropic"] as const;
 
+function getAgentDir() {
+	return process.env.PI_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+}
+
 function getAuthPath() {
-	return join(process.env.PI_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "auth.json");
+	return join(getAgentDir(), "auth.json");
+}
+
+function getModelsCachePath() {
+	return join(getAgentDir(), "cache", "pi-opencode", "models.dev.api.json");
 }
 
 function saveApiKeyForAllOpenCodeProviders(apiKey: string) {
@@ -57,7 +65,6 @@ function saveApiKeyForAllOpenCodeProviders(apiKey: string) {
 
 	writeFileSync(authPath, JSON.stringify(data, null, 2), "utf-8");
 	try {
-		// Best effort: keep the saved token private on POSIX platforms.
 		chmodSync(authPath, 0o600);
 	} catch {
 		// chmod is not always meaningful on Windows.
@@ -75,12 +82,9 @@ async function loginOpenCodeApiKey(callbacks: OAuthLoginCallbacks): Promise<OAut
 		placeholder: "opencode API key",
 	})).trim();
 
-	if (!apiKey) {
-		throw new Error("OpenCode API key cannot be empty");
-	}
+	if (!apiKey) throw new Error("OpenCode API key cannot be empty");
 
 	saveApiKeyForAllOpenCodeProviders(apiKey);
-
 	return { access: apiKey, refresh: apiKey, expires: 4102444800000 };
 }
 
@@ -93,141 +97,108 @@ function opencodeApiKeyLogin(name: string) {
 	};
 }
 
-function toOpenAIModel(m: ModelDef) {
+function isAnthropicModel(model: ModelsDevModel) {
+	return model.provider?.npm === "@ai-sdk/anthropic";
+}
+
+function toPiModel(model: ModelsDevModel, anthropic: boolean) {
+	const input = (model.modalities?.input ?? ["text"]).filter((m): m is Modality => m === "text" || m === "image");
+
 	return {
-		id: m.id,
-		name: m.name,
-		reasoning: m.reasoning,
-		input: [...m.input] as Modality[],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: m.contextWindow,
-		maxTokens: m.maxTokens,
-		compat: OAI_COMPAT,
+		id: model.id,
+		name: model.name ?? model.id,
+		reasoning: Boolean(model.reasoning),
+		input: input.length ? input : (["text"] as Modality[]),
+		cost: {
+			input: model.cost?.input ?? 0,
+			output: model.cost?.output ?? 0,
+			cacheRead: model.cost?.cache_read ?? 0,
+			cacheWrite: model.cost?.cache_write ?? 0,
+		},
+		contextWindow: model.limit?.context ?? DEFAULT_CONTEXT_WINDOW,
+		maxTokens: model.limit?.output ?? DEFAULT_MAX_TOKENS,
+		...(anthropic ? {} : { compat: OAI_COMPAT }),
 	};
 }
 
-function toAnthropicModel(m: ModelDef) {
-	return {
-		id: m.id,
-		name: m.name,
-		reasoning: m.reasoning,
-		input: [...m.input] as Modality[],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: m.contextWindow,
-		maxTokens: m.maxTokens,
-	};
+function readCachedModelsDevData() {
+	const cachePath = getModelsCachePath();
+	if (!existsSync(cachePath)) return undefined;
+
+	try {
+		return JSON.parse(readFileSync(cachePath, "utf-8")) as ModelsDevResponse;
+	} catch {
+		return undefined;
+	}
 }
 
-// ───────── OpenCode Zen ─────────
+function writeCachedModelsDevData(data: ModelsDevResponse) {
+	const cachePath = getModelsCachePath();
+	mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
+	writeFileSync(cachePath, JSON.stringify(data), "utf-8");
+}
 
-// OpenAI Chat Completions compatible models (GPT / Gemini / Qwen / GLM / Kimi / etc.)
-const ZEN_OPENAI_MODELS: ModelDef[] = [
-	// GPT
-	{ id: "gpt-5.4", name: "GPT 5.4", reasoning: true, input: ["text"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.4-pro", name: "GPT 5.4 Pro", reasoning: true, input: ["text"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.4-mini", name: "GPT 5.4 Mini", reasoning: true, input: ["text"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.4-nano", name: "GPT 5.4 Nano", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "gpt-5.3-codex", name: "GPT 5.3 Codex", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.3-codex-spark", name: "GPT 5.3 Codex Spark", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.2", name: "GPT 5.2", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.2-codex", name: "GPT 5.2 Codex", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.1", name: "GPT 5.1", reasoning: true, input: ["text", "image"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "gpt-5.1-codex-max", name: "GPT 5.1 Codex Max", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 64000 },
-	{ id: "gpt-5.1-codex", name: "GPT 5.1 Codex", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5.1-codex-mini", name: "GPT 5.1 Codex Mini", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 16384 },
-	{ id: "gpt-5", name: "GPT 5", reasoning: true, input: ["text", "image"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "gpt-5-codex", name: "GPT 5 Codex", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "gpt-5-nano", name: "GPT 5 Nano", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
+async function fetchModelsDevData() {
+	const response = await fetch(MODELS_DEV_API);
+	if (!response.ok) throw new Error(`Failed to fetch ${MODELS_DEV_API}: ${response.status} ${response.statusText}`);
+	const data = (await response.json()) as ModelsDevResponse;
+	writeCachedModelsDevData(data);
+	return data;
+}
 
-	// Gemini
-	{ id: "gemini-3.1-pro", name: "Gemini 3.1 Pro", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32768 },
-	{ id: "gemini-3-pro", name: "Gemini 3 Pro", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32768 },
-	{ id: "gemini-3-flash", name: "Gemini 3 Flash", reasoning: true, input: ["text", "image"], contextWindow: 128000, maxTokens: 16384 },
+function getOpenCodeModels(data: ModelsDevResponse, provider: OpenCodeProvider, anthropic: boolean) {
+	const models = Object.values(data[provider]?.models ?? {}).filter((model) => isAnthropicModel(model) === anthropic);
+	return models.map((model) => toPiModel(model, anthropic));
+}
 
-	// Open models via chat completions
-	{ id: "qwen3.6-plus", name: "Qwen 3.6 Plus", reasoning: false, input: ["text"], contextWindow: 1000000, maxTokens: 65536 },
-	{ id: "qwen3.5-plus", name: "Qwen 3.5 Plus", reasoning: false, input: ["text"], contextWindow: 1000000, maxTokens: 65536 },
-	{ id: "minimax-m2.5-free", name: "MiniMax M2.5 Free", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "glm-5.1", name: "GLM 5.1", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "glm-5", name: "GLM 5", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "glm-4.7", name: "GLM 4.7", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "glm-4.6", name: "GLM 4.6", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "kimi-k2.5", name: "Kimi K2.5", reasoning: true, input: ["text", "image"], contextWindow: 262144, maxTokens: 65536 },
-	{ id: "kimi-k2", name: "Kimi K2", reasoning: true, input: ["text", "image"], contextWindow: 262144, maxTokens: 65536 },
-	{ id: "kimi-k2-thinking", name: "Kimi K2 Thinking", reasoning: true, input: ["text", "image"], contextWindow: 262144, maxTokens: 65536 },
-	{ id: "kimi-k2.6", name: "Kimi K2.6", reasoning: true, input: ["text", "image"], contextWindow: 262144, maxTokens: 65536 },
-	{ id: "big-pickle", name: "Big Pickle", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "nemotron-3-super-free", name: "Nemotron 3 Super Free", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-];
+function registerOpenCodeProviders(pi: ExtensionAPI, modelsDevData: ModelsDevResponse) {
+	const zenOpenAIModels = getOpenCodeModels(modelsDevData, "opencode", false);
+	const zenAnthropicModels = getOpenCodeModels(modelsDevData, "opencode", true);
+	const goOpenAIModels = getOpenCodeModels(modelsDevData, "opencode-go", false);
+	const goAnthropicModels = getOpenCodeModels(modelsDevData, "opencode-go", true);
 
-// Anthropic Messages API models (Claude family + MiniMax)
-const ZEN_ANTHROPIC_MODELS: ModelDef[] = [
-	{ id: "claude-opus-4-7", name: "Claude Opus 4.7", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "claude-opus-4-6", name: "Claude Opus 4.6", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "claude-opus-4-5", name: "Claude Opus 4.5", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "claude-opus-4-1", name: "Claude Opus 4.1", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 32000 },
-	{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 16384 },
-	{ id: "claude-sonnet-4", name: "Claude Sonnet 4", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 16384 },
-	{ id: "claude-haiku-4-5", name: "Claude Haiku 4.5", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 8192 },
-	{ id: "claude-3-5-haiku", name: "Claude Haiku 3.5", reasoning: true, input: ["text", "image"], contextWindow: 200000, maxTokens: 8192 },
-	{ id: "minimax-m2.5", name: "MiniMax M2.5", reasoning: false, input: ["text"], contextWindow: 1000000, maxTokens: 65536 },
-];
-
-// ───────── OpenCode Go ─────────
-
-const GO_OPENAI_MODELS: ModelDef[] = [
-	{ id: "glm-5.1", name: "GLM 5.1", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "glm-5", name: "GLM 5", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 16384 },
-	{ id: "kimi-k2.5", name: "Kimi K2.5", reasoning: true, input: ["text", "image"], contextWindow: 262144, maxTokens: 65536 },
-	{ id: "kimi-k2.6", name: "Kimi K2.6", reasoning: true, input: ["text", "image"], contextWindow: 262144, maxTokens: 65536 },
-	{ id: "mimo-v2-pro", name: "MiMo V2 Pro", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 32768 },
-	{ id: "mimo-v2-omni", name: "MiMo V2 Omni", reasoning: true, input: ["text", "image"], contextWindow: 128000, maxTokens: 32768 },
-	{ id: "qwen3.6-plus", name: "Qwen 3.6 Plus", reasoning: false, input: ["text"], contextWindow: 1000000, maxTokens: 65536 },
-	{ id: "qwen3.5-plus", name: "Qwen 3.5 Plus", reasoning: false, input: ["text"], contextWindow: 1000000, maxTokens: 65536 },
-	{ id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", reasoning: true, input: ["text"], contextWindow: 1000000, maxTokens: 384000 },
-	{ id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", reasoning: true, input: ["text"], contextWindow: 1000000, maxTokens: 384000 },
-];
-
-const GO_ANTHROPIC_MODELS: ModelDef[] = [
-	{ id: "minimax-m2.7", name: "MiniMax M2.7", reasoning: true, input: ["text"], contextWindow: 1000000, maxTokens: 65536 },
-	{ id: "minimax-m2.5", name: "MiniMax M2.5", reasoning: false, input: ["text"], contextWindow: 1000000, maxTokens: 65536 },
-];
-
-export default function (pi: ExtensionAPI) {
-	// Zen — OpenAI Chat Completions
 	pi.registerProvider("opencode-zen", {
 		baseUrl: "https://opencode.ai/zen/v1",
 		apiKey: "OPENCODE_API_KEY",
 		api: "openai-completions",
 		oauth: opencodeApiKeyLogin("OpenCode Zen API Key"),
-		models: ZEN_OPENAI_MODELS.map(toOpenAIModel),
+		models: zenOpenAIModels,
 	});
 
-	// Zen — Anthropic Messages (Claude family + MiniMax)
 	pi.registerProvider("opencode-zen-anthropic", {
 		baseUrl: "https://opencode.ai/zen",
 		apiKey: "OPENCODE_API_KEY",
 		api: "anthropic-messages",
 		oauth: opencodeApiKeyLogin("OpenCode Zen Anthropic API Key"),
-		models: ZEN_ANTHROPIC_MODELS.map(toAnthropicModel),
+		models: zenAnthropicModels,
 	});
 
-	// Go — OpenAI Chat Completions
 	pi.registerProvider("opencode-go", {
 		baseUrl: "https://opencode.ai/zen/go/v1",
 		apiKey: "OPENCODE_API_KEY",
 		api: "openai-completions",
 		oauth: opencodeApiKeyLogin("OpenCode Go API Key"),
-		models: GO_OPENAI_MODELS.map(toOpenAIModel),
+		models: goOpenAIModels,
 	});
 
-	// Go — Anthropic Messages (MiniMax)
 	pi.registerProvider("opencode-go-anthropic", {
 		baseUrl: "https://opencode.ai/zen/go",
 		apiKey: "OPENCODE_API_KEY",
 		api: "anthropic-messages",
 		oauth: opencodeApiKeyLogin("OpenCode Go Anthropic API Key"),
-		models: GO_ANTHROPIC_MODELS.map(toAnthropicModel),
+		models: goAnthropicModels,
 	});
+}
+
+export default function (pi: ExtensionAPI) {
+	const cachedModelsDevData = readCachedModelsDevData();
+	if (cachedModelsDevData) registerOpenCodeProviders(pi, cachedModelsDevData);
+
+	void fetchModelsDevData()
+		.then((freshModelsDevData) => registerOpenCodeProviders(pi, freshModelsDevData))
+		.catch((error) => {
+			const message = `[pi-opencode] Failed to refresh models.dev cache: ${error instanceof Error ? error.message : String(error)}`;
+			if (cachedModelsDevData) console.warn(message);
+			else console.error(message);
+		});
 }
